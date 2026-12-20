@@ -1,0 +1,5 @@
+// Xol Terminal: apt inside proot (no root, no user switching)
+APT::Sandbox::User "root";
+APT::Install-Recommends "false";
+Acquire::Retries "3";
+Dpkg::Options { "--force-unsafe-io"; };

@@ -1,0 +1,18 @@
+Xol Terminal
+Copyright 2026 The Xol Terminal Authors
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+This product bundles or downloads the following third-party components:
+
+- DejaVu Sans Mono (app/src/main/assets/xol/font.ttf): Bitstream Vera / DejaVu license,
+  free to use, copy and redistribute. You can replace it with any monospace TTF.
+- Apache Commons Compress (Gradle dependency): Apache License 2.0.
+- Catppuccin Mocha palette: MIT License, (c) Catppuccin. Colors only.
+- Nova color scheme by Trevor D. Miller: MIT License. Colors only.
+- proot and the proot loader (fetched by scripts/fetch-proot.sh, not stored in this repository):
+  GNU GPL v2. Source: https://github.com/proot-me/proot
+- talloc (fetched by scripts/fetch-proot.sh): GNU LGPL v3. Source: https://talloc.samba.org
+- Ubuntu base root filesystem (downloaded on first launch from cdimage.ubuntu.com) and the
+  packages installed from the Ubuntu repositories: licensed by their respective authors;
+  see /usr/share/doc/*/copyright inside the Ubuntu environment.

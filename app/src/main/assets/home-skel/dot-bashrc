@@ -1,0 +1,26 @@
+# ~/.bashrc  ·  Xol Terminal (Ubuntu, rootless)
+# Safe to edit. Delete this file to get the default back on the next fresh install.
+
+case $- in *i*) ;; *) return ;; esac
+
+[ -r /etc/profile.d/xol.sh ] && . /etc/profile.d/xol.sh
+
+HISTSIZE=5000
+HISTFILESIZE=10000
+shopt -s histappend checkwinsize
+
+alias ls='ls --color=auto'
+alias ll='ls -alF'
+alias la='ls -A'
+alias grep='grep --color=auto'
+alias ..='cd ..'
+alias update='apt-get update && apt-get upgrade -y'
+
+# First launch: refresh apt and install the packages from xol.properties
+if [ -x /usr/local/bin/xol-firstboot ]; then
+    /usr/local/bin/xol-firstboot
+fi
+
+if [ -z "${XOL_QUIET:-}" ]; then
+    xol banner
+fi

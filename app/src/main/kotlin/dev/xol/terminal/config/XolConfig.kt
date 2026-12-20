@@ -5,6 +5,8 @@ package dev.xol.terminal.config
 import android.content.Context
 import android.graphics.Typeface
 import dev.xol.terminal.Paths
+import dev.xol.terminal.boot.Desktop
+import dev.xol.terminal.boot.Distro
 import dev.xol.terminal.term.Keys
 import java.io.File
 
@@ -23,12 +25,20 @@ class XolConfig(private val paths: Paths) {
     val colors = PropFile(File(paths.xolDir, "colors.properties"))
     val keypad = PropFile(File(paths.xolDir, "keypad.properties"))
 
+    /** colors.properties on top of every ~/.xol/themes/*.properties. */
+    var themes: Map<String, String> = emptyMap(); private set
     var palette: Palette = Palette.mocha(); private set
     var typeface: Typeface = Typeface.MONOSPACE; private set
 
     fun load() {
         xol.load(); colors.load(); keypad.load()
-        palette = Palette.fromProps(colors.str("theme", "mocha"), colors)
+        val merged = LinkedHashMap<String, String>()
+        File(paths.xolDir, "themes").listFiles { f -> f.name.endsWith(".properties") }?.sortedBy { it.name }?.forEach {
+            val pf = PropFile(it); pf.load(); merged.putAll(pf.map)
+        }
+        merged.putAll(colors.map)
+        themes = merged
+        palette = Palette.fromProps(colors.str("theme", "mocha"), themes)
         typeface = try {
             val f = File(paths.xolDir, xol.str("font.file", "font.ttf"))
             if (f.isFile) Typeface.createFromFile(f) else Typeface.MONOSPACE
@@ -38,8 +48,14 @@ class XolConfig(private val paths: Paths) {
     }
 
     /** Sum of modification times, used to notice edits made from inside Ubuntu. */
-    fun stamp(): Long = listOf(xol.file, colors.file, keypad.file, File(paths.xolDir, xol.str("font.file", "font.ttf")))
-        .sumOf { it.lastModified() }
+    fun stamp(): Long = listOf(xol.file, colors.file, keypad.file, File(paths.xolDir, xol.str("font.file", "font.ttf")),
+        File(paths.xolDir, "themes"))
+        .sumOf { it.lastModified() } +
+        (File(paths.xolDir, "themes").listFiles()?.sumOf { it.lastModified() } ?: 0L)
+
+    /** Every theme that defines a background, e.g. mocha, nova, dracula... */
+    fun themeNames(): List<String> =
+        themes.keys.filter { it.endsWith(".background") }.map { it.removeSuffix(".background") }.sorted()
 
     fun setTheme(name: String) = colors.set("theme", name)
 
@@ -52,6 +68,18 @@ class XolConfig(private val paths: Paths) {
     val keepScreenOn: Boolean get() = xol.bool("keep.screen.on", false)
     val showExtraKeys: Boolean get() = xol.bool("extra.keys", true)
     val term: String get() = xol.str("term", "xterm-256color")
+
+    // ---- distros and desktops
+    val distro: Distro get() = Distro.of(xol.str("distro", "ubuntu"))
+    val desktopRes: String get() = xol.str("desktop.resolution", "1280x720")
+    val desktopPort: Int get() = xol.int("desktop.port", 6080).coerceIn(1024, 65535)
+    val desktopTheme: String get() = xol.str("desktop.theme", "mocha")
+
+    /** `desktop.environment.<distro>` wins over `desktop.environment`; `auto` = the distro's default. */
+    fun desktopFor(d: Distro): Desktop {
+        val v = xol.str("desktop.environment.${d.id}", xol.str("desktop.environment", "auto"))
+        return Desktop.of(v)?.takeIf { it in d.desktops } ?: d.defaultDesktop
+    }
 
     /** Rows of the extra-keys bar as declared by `row.N` in keypad.properties. */
     fun keypadRows(): List<List<KeySpec>> {

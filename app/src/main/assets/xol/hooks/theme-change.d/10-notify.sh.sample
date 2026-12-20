@@ -1,0 +1,2 @@
+# $1 is the new theme name.
+echo "theme is now $1"

@@ -1,0 +1,2 @@
+# Print a short reminder every time a shell opens.
+echo "tip: xol theme | xol lib list | xol-desktop start"

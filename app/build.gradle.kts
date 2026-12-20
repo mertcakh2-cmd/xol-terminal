@@ -14,8 +14,8 @@ android {
         // targetSdk 28 on purpose: like Termux, this keeps the app allowed to exec files it
         // unpacks into its own storage (proot + the Ubuntu rootfs). Not meant for Google Play.
         targetSdk = 28
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         ndk { abiFilters += listOf("arm64-v8a") }
     }
@@ -60,4 +60,6 @@ android {
 dependencies {
     // Apache-2.0, reads the ubuntu-base .tar.gz without root.
     implementation("org.apache.commons:commons-compress:1.26.2")
+    // Debian's rootfs ships as .tar.xz (public domain).
+    implementation("org.tukaani:xz:1.9")
 }

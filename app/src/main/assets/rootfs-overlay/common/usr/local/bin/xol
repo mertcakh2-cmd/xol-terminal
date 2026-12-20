@@ -1,0 +1,105 @@
+#!/bin/bash
+# xol: control the Xol Terminal app from inside the distro.
+set -u
+. /usr/local/lib/xol/common.sh
+
+XOL_DIR="${HOME}/.xol"
+
+reload() { printf '\033]777;xol;reload\007'; }
+
+prop_set() { # file key value
+    local f="$1" k="$2" v="$3"
+    if grep -q "^${k}=" "$f" 2>/dev/null; then
+        sed -i "s|^${k}=.*|${k}=${v}|" "$f"
+    else
+        printf '%s=%s\n' "$k" "$v" >> "$f"
+    fi
+}
+
+theme_names() {
+    {
+        sed -n 's/^\([A-Za-z0-9_-]*\)\.background=.*/\1/p' "$XOL_DIR/colors.properties" 2>/dev/null
+        for f in "$XOL_DIR"/themes/*.properties; do
+            [ -f "$f" ] && sed -n 's/^\([A-Za-z0-9_-]*\)\.background=.*/\1/p' "$f"
+        done
+    } | sort -u
+}
+
+banner() {
+    local distro name
+    distro="$(xol_distro)"
+    name="$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-$distro}")"
+    printf '%s __  _____  _     %s\n' "$c_mauve" "$c_off"
+    printf '%s \\ \\/ / _ \\| |    %s   %s%s%s\n' "$c_mauve" "$c_off" "$c_blue" "$name" "$c_off"
+    printf '%s  \\  / | | | |    %s   %srootless  ·  %s%s\n' "$c_mauve" "$c_off" "$c_dim" "$(uname -m)" "$c_off"
+    printf '%s  /  \\ |_| | |___ %s   %s~/.xol to customize  ·  xol help%s\n' "$c_mauve" "$c_off" "$c_dim" "$c_off"
+    printf '%s /_/\\_\\___/|_____|%s   %sxol-desktop start  ·  xol lib list%s\n\n' "$c_mauve" "$c_off" "$c_dim" "$c_off"
+}
+
+usage() {
+    cat <<'EOF'
+xol - Xol Terminal helper
+
+  xol reload              re-read ~/.xol/* now
+  xol theme [name]        list themes, or switch (reloads)
+  xol size <n>            font size in sp         (reloads)
+  xol config              print the config folder
+  xol edit [file]         edit xol | colors | keypad  (default: xol)
+  xol info                versions and paths
+  xol lib <list|install>  development library groups (xol-lib)
+  xol desktop <...>       desktop environment (xol-desktop)
+  xol hook run <event>    run ~/.xol/hooks/<event>.d/*.sh
+  xol hook list           show installed hooks
+  xol banner              print the welcome banner
+
+Hook events: session-start, theme-change, desktop-start, desktop-stop, first-boot-done
+EOF
+}
+
+case "${1:-help}" in
+    reload) reload ;;
+    theme)
+        if [ $# -lt 2 ]; then
+            echo "current: $(sed -n 's/^theme=//p' "$XOL_DIR/colors.properties" 2>/dev/null)"
+            echo "available:"; theme_names | sed 's/^/  /'
+            exit 0
+        fi
+        if theme_names | grep -qx "$2"; then
+            prop_set "$XOL_DIR/colors.properties" theme "$2"
+            reload
+            XOL_THEME="$2" hook_run theme-change "$2"
+        else
+            echo "unknown theme '$2'. Available:" >&2; theme_names | sed 's/^/  /' >&2; exit 2
+        fi ;;
+    size)
+        case "${2:-}" in
+            ''|*[!0-9]*) echo "usage: xol size <number>" >&2; exit 2 ;;
+            *) prop_set "$XOL_DIR/xol.properties" font.size "$2"; reload ;;
+        esac ;;
+    config) echo "$XOL_DIR" ;;
+    edit)
+        f="${2:-xol}"
+        case "$f" in xol|colors|keypad) ;; *) echo "usage: xol edit xol|colors|keypad" >&2; exit 2 ;; esac
+        "${EDITOR:-nano}" "$XOL_DIR/$f.properties" && reload ;;
+    info)
+        . /etc/os-release 2>/dev/null
+        echo "Distro : ${PRETTY_NAME:-unknown}"
+        echo "Arch   : $(uname -m)"
+        echo "Config : $XOL_DIR"
+        echo "Theme  : $(sed -n 's/^theme=//p' "$XOL_DIR/colors.properties" 2>/dev/null)"
+        case "$(xol_distro)" in
+            arch) echo "Mirror : $(sed -n 's/^Server *= *//p' /etc/pacman.d/mirrorlist 2>/dev/null | head -1)" ;;
+            *)    echo "Mirror : $(sed -n 's/^URIs: //p' /etc/apt/sources.list.d/*.sources 2>/dev/null | head -1)" ;;
+        esac ;;
+    lib) shift; exec xol-lib "$@" ;;
+    desktop) shift; exec xol-desktop "$@" ;;
+    hook)
+        case "${2:-}" in
+            run) [ -n "${3:-}" ] || { echo "usage: xol hook run <event>" >&2; exit 2; }; hook_run "$3" "${@:4}" ;;
+            list) ls -1 "$XOL_DIR"/hooks/*.d/*.sh 2>/dev/null || echo "no hooks installed (see ~/.xol/hooks/README.md)" ;;
+            *) echo "usage: xol hook run <event> | list" >&2; exit 2 ;;
+        esac ;;
+    banner) banner ;;
+    help|-h|--help) usage ;;
+    *) usage; exit 2 ;;
+esac

@@ -23,6 +23,8 @@ class TerminalSession(
 ) : Emulator.Callbacks {
     @Volatile var title: String = "bash"
     @Volatile var exitCode: Int? = null
+    /** Short prefix shown on the tab, e.g. "arch·" or "desk·". */
+    var tag: String = ""
 
     val emu = Emulator(cols, rows, scrollback, this)
 

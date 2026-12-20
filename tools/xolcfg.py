@@ -65,13 +65,39 @@ def check(folder):
             errors.append("xol.properties: cursor.style must be block, bar or underline")
         if xol.get("volume.down", "CTRL").upper() not in ("CTRL", "ALT", "ESC", "TAB", "NONE"):
             errors.append("xol.properties: volume.down must be CTRL, ALT, ESC, TAB or NONE")
+        if xol.get("distro", "ubuntu") not in ("ubuntu", "debian", "arch"):
+            errors.append("xol.properties: distro must be ubuntu, debian or arch")
+        for k, v in xol.items():
+            if k == "desktop.environment" or k.startswith("desktop.environment."):
+                if v not in ("auto", "xfce", "gnome", "sway", "hyprland"):
+                    errors.append(f"xol.properties: {k} must be auto, xfce, gnome, sway or hyprland")
+                if v == "hyprland" and k.endswith((".ubuntu", ".debian")):
+                    errors.append(f"xol.properties: {k}=hyprland is only offered on Arch")
+        res = xol.get("desktop.resolution", "1280x720")
+        if not re.fullmatch(r"\d{3,4}x\d{3,4}", res):
+            errors.append(f"xol.properties: desktop.resolution must look like 1280x720, got {res!r}")
+        port = xol.get("desktop.port", "6080")
+        if not port.isdigit() or not 1024 <= int(port) <= 65535:
+            errors.append("xol.properties: desktop.port must be 1024-65535")
         ff = xol.get("font.file", "font.ttf")
         if not os.path.isfile(os.path.join(folder, ff)):
             errors.append(f"xol.properties: font.file {ff!r} does not exist in the folder")
 
+    # extra themes live in themes/*.properties and are merged under colors.properties
+    extra = {}
+    tdir = os.path.join(folder, "themes")
+    if os.path.isdir(tdir):
+        for fn in sorted(os.listdir(tdir)):
+            if fn.endswith(".properties"):
+                try:
+                    extra.update(read_props(os.path.join(tdir, fn)))
+                except ValueError as e:
+                    errors.append(str(e))
+
     if colors is not None:
+        colors = {**extra, **colors}
         theme = colors.get("theme", "mocha")
-        known = {k.split(".", 1)[0] for k in colors if "." in k}
+        known = {k.split(".", 1)[0] for k in colors if "." in k and k != "theme"}
         if theme not in known and theme not in ("mocha", "nova"):
             errors.append(f"colors.properties: theme={theme!r} has no '{theme}.*' keys")
         for t in sorted(known):

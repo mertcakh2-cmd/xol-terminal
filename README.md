@@ -59,6 +59,34 @@ key.QUIT.send=\e:q!\r
 
 Check your files any time with `python3 tools/xolcfg.py ~/.xol`.
 
+## Distros and desktops
+
+Menu → **New session…** opens Ubuntu, Debian or Arch Linux ARM (each is downloaded on first use,
+rootless, via proot). Menu → **Default distro…** picks what the **+** button opens.
+Home (`~/.xol`, dotfiles) is shared between all of them.
+
+Menu → **Desktop…** starts a desktop inside the app (VNC + noVNC in a WebView on `127.0.0.1`):
+
+| Distro | Choices | Default |
+|---|---|---|
+| Ubuntu | XFCE, GNOME, Sway | XFCE |
+| Debian | XFCE, GNOME, Sway | XFCE |
+| Arch | Hyprland, XFCE, GNOME, Sway | Hyprland, falls back to XFCE |
+
+Chromium is installed with the desktop and has internet through the phone (`chromium` runs with the
+flags proot needs). On Ubuntu it comes from the `xtradeb/apps` PPA because Ubuntu's own package is a snap.
+Inside any distro: `xol desktop`, `xol-desktop start xfce`, `xol-desktop theme list`.
+
+## Themes, hooks and libs
+
+- **Terminal themes:** mocha, nova plus macchiato, tokyonight, dracula, gruvbox, nord, onedark,
+  solarized. Menu → **Theme…**, or `xol theme <name>`. Drop your own `*.properties` into `~/.xol/themes/`.
+- **Desktop themes:** `desktop.theme=mocha|nova|greybird|adwaita-dark` (Papirus icons, wallpaper included).
+- **Hooks:** scripts in `~/.xol/hooks/<event>.d/*.sh` run on `session-start`, `theme-change`,
+  `desktop-start` and `first-boot-done`. See `~/.xol/hooks/README.md`. `xol hook list`.
+- **Libs:** `xol-lib list` / `xol-lib install build python go rust node gl net media` (or `all`),
+  mapped to the right packages for apt and pacman.
+
 ## Packages
 
 Inside the app it is plain Ubuntu:
@@ -111,6 +139,15 @@ Use `REPO=name VISIBILITY=private bash scripts/publish.sh` to change the default
 - proot is slower than native for heavy syscall workloads and cannot do everything a real root can (no real
   `mount`, no kernel modules, `/proc` is partial). It is the price of not needing root.
 - Selecting text: long-press and drag, release to copy. Pinch to zoom. Volume-down acts as Ctrl by default.
+
+Known limits of the new features (not tested on a real device when written):
+
+- Hyprland needs GPU/DRM access that proot does not give; it runs on software rendering and
+  usually fails, in which case `xol-desktop` falls back to XFCE after about 25 s.
+- GNOME over VNC is heavy and experimental. XFCE is the recommended choice.
+- The Wayland desktops (Sway, Hyprland) use wayvnc without a password, bound to loopback only,
+  so other apps on the same phone could connect. X11 desktops use a random per-launch password.
+- Arch Linux ARM has no x86_64 build. The Debian/Arch download URLs can be overridden in `xol.properties`.
 
 ## License
 

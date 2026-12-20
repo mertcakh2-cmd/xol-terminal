@@ -1,0 +1,64 @@
+#!/bin/bash
+# xol-lib: install groups of development libraries on Ubuntu, Debian or Arch Linux.
+#   xol-lib list
+#   xol-lib install build python gl      (or: xol-lib install all)
+set -u
+. /usr/local/lib/xol/common.sh
+
+GROUPS_ALL="build python go rust node gl net media"
+
+group_pkgs() { # group -> package names for the current distro
+    case "$(xol_distro):$1" in
+        arch:build)  echo "base-devel cmake git gdb" ;;
+        arch:python) echo "python python-pip" ;;
+        arch:go)     echo "go" ;;
+        arch:rust)   echo "rust" ;;
+        arch:node)   echo "nodejs npm" ;;
+        arch:gl)     echo "mesa mesa-utils glu vulkan-headers vulkan-icd-loader sdl2" ;;
+        arch:net)    echo "openssl curl libffi zlib" ;;
+        arch:media)  echo "ffmpeg libpng libjpeg-turbo" ;;
+        *:build)     echo "build-essential cmake pkg-config git make gdb" ;;
+        *:python)    echo "python3 python3-pip python3-venv python3-dev" ;;
+        *:go)        echo "golang" ;;
+        *:rust)      echo "rustc cargo" ;;
+        *:node)      echo "nodejs npm" ;;
+        *:gl)        echo "libgl-dev libegl-dev libgles-dev libvulkan-dev mesa-vulkan-drivers libsdl2-dev mesa-utils" ;;
+        *:net)       echo "libssl-dev libcurl4-openssl-dev libffi-dev zlib1g-dev" ;;
+        *:media)     echo "ffmpeg libpng-dev libjpeg-dev" ;;
+        *)           return 1 ;;
+    esac
+}
+
+describe() {
+    case "$1" in
+        build)  echo "compilers, make, cmake, gdb, git" ;;
+        python) echo "Python 3 with pip and venv" ;;
+        go)     echo "Go toolchain" ;;
+        rust)   echo "Rust (rustc + cargo)" ;;
+        node)   echo "Node.js and npm" ;;
+        gl)     echo "OpenGL / EGL / GLES / Vulkan headers, Mesa, SDL2" ;;
+        net)    echo "OpenSSL, libcurl, libffi, zlib headers" ;;
+        media)  echo "ffmpeg, libpng, libjpeg" ;;
+    esac
+}
+
+case "${1:-list}" in
+    list)
+        printf 'Library groups for %s:\n' "$(xol_distro)"
+        for g in $GROUPS_ALL; do printf '  %-7s %s\n' "$g" "$(describe "$g")"; done
+        echo; echo "Install with: xol-lib install <group...|all>" ;;
+    install)
+        shift
+        [ $# -gt 0 ] || die "usage: xol-lib install <group...|all>"
+        [ "$1" = all ] && set -- $GROUPS_ALL
+        arch_prepare_pacman
+        pm_update || die "package index update failed (offline?)"
+        for g in "$@"; do
+            pk="$(group_pkgs "$g")" || { warn "unknown group '$g'"; continue; }
+            say "$g: $pk"
+            # shellcheck disable=SC2086
+            pm_install $pk || pm_install_each $pk
+        done
+        say "done" ;;
+    *) echo "usage: xol-lib list | install <group...|all>" >&2; exit 2 ;;
+esac

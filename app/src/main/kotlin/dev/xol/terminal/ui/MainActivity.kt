@@ -4,6 +4,8 @@ package dev.xol.terminal.ui
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -23,11 +25,16 @@ import android.widget.TextView
 import android.widget.Toast
 import dev.xol.terminal.Paths
 import dev.xol.terminal.boot.Bootstrap
+import dev.xol.terminal.boot.Desktop
+import dev.xol.terminal.boot.Distro
 import dev.xol.terminal.boot.Launcher
 import dev.xol.terminal.config.XolConfig
 import dev.xol.terminal.service.KeepAliveService
 import dev.xol.terminal.term.Sessions
 import dev.xol.terminal.term.TerminalSession
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.security.SecureRandom
 
 class MainActivity : Activity(), Sessions.Ui {
     private lateinit var paths: Paths
@@ -111,7 +118,7 @@ class MainActivity : Activity(), Sessions.Ui {
             setPadding(dp(32), dp(32), dp(32), dp(32))
             visibility = View.GONE
         }
-        overlayTitle = TextView(this).apply { textSize = 20f; gravity = Gravity.CENTER; text = "Setting up Ubuntu" }
+        overlayTitle = TextView(this).apply { textSize = 20f; gravity = Gravity.CENTER; text = "Setting up" }
         overlayBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
         overlayStatus = TextView(this).apply { textSize = 14f; gravity = Gravity.CENTER }
         overlay.addView(overlayTitle)
@@ -169,7 +176,7 @@ class MainActivity : Activity(), Sessions.Ui {
         val pal = cfg.palette
         for (s in Sessions.list) {
             val active = s === current
-            val label = (if (s.exitCode != null) "✕ " else "") + "${s.id}: ${s.title.take(18)}"
+            val label = (if (s.exitCode != null) "✕ " else "") + "${s.tag}${s.id}: ${s.title.take(18)}"
             val tv = TextView(this).apply {
                 text = label
                 textSize = 13f
@@ -190,32 +197,60 @@ class MainActivity : Activity(), Sessions.Ui {
 
     private fun showMenu(anchor: View) {
         val m = PopupMenu(this, anchor)
-        val items = listOf(
-            "New session", "Close session", "Copy visible screen", "Paste", "—",
-            "Theme: Catppuccin Mocha", "Theme: Nova", "Theme: custom", "—",
-            "Font size +", "Font size -", "Reload .xol", "Reset terminal", "Exit app",
-        )
+        val items = ArrayList<String>()
+        items += listOf("New session…", "Close session", "—", "Desktop…")
+        if (DesktopState.active) items += listOf("Open desktop view", "Stop desktop")
+        items += listOf("—", "Theme…", "Default distro…", "—", "Copy visible screen", "Paste", "—",
+            "Font size +", "Font size -", "Reload .xol", "Reset terminal", "Exit app")
         items.forEachIndexed { i, t -> if (t != "—") m.menu.add(0, i, i, t) }
         m.setOnMenuItemClickListener { item ->
             when (items[item.itemId]) {
-                "New session" -> newSession()
+                "New session…" -> pickDistro("New session") { newSession(it) }
                 "Close session" -> current?.let { closeSession(it) }
+                "Desktop…" -> pickDistro("Desktop on…") { d -> pickDesktop(d) { de -> startDesktop(d, de) } }
+                "Open desktop view" -> openDesktopView()
+                "Stop desktop" -> stopDesktop()
+                "Theme…" -> pickTheme()
+                "Default distro…" -> pickDistro("Default distro") {
+                    cfg.xol.set("distro", it.id); reloadConfig(false)
+                    Toast.makeText(this, "Default: ${it.label}", Toast.LENGTH_SHORT).show()
+                }
                 "Copy visible screen" -> copyScreen()
                 "Paste" -> term.paste()
-                "Theme: Catppuccin Mocha" -> { cfg.setTheme("mocha"); reloadConfig(true) }
-                "Theme: Nova" -> { cfg.setTheme("nova"); reloadConfig(true) }
-                "Theme: custom" -> { cfg.setTheme("custom"); reloadConfig(true) }
                 "Font size +" -> { cfg.xol.set("font.size", (cfg.fontSize + 1).toString()); reloadConfig(false) }
                 "Font size -" -> { cfg.xol.set("font.size", (cfg.fontSize - 1).toString()); reloadConfig(false) }
                 "Reload .xol" -> reloadConfig(true)
                 "Reset terminal" -> current?.emu?.reset()
                 "Exit app" -> startService(
-                    android.content.Intent(this, KeepAliveService::class.java).setAction(KeepAliveService.ACTION_EXIT),
+                    Intent(this, KeepAliveService::class.java).setAction(KeepAliveService.ACTION_EXIT),
                 )
             }
             true
         }
         m.show()
+    }
+
+    private fun pickDistro(title: String, then: (Distro) -> Unit) {
+        val ds = Distro.values()
+        val names = Array(ds.size) { i ->
+            val d = ds[i]
+            d.label + if (!paths.proot.isFile || Bootstrap.isInstalled(paths, d)) "" else "  (downloads on first use)"
+        }
+        AlertDialog.Builder(this).setTitle(title).setItems(names) { _, i -> then(ds[i]) }.show()
+    }
+
+    private fun pickDesktop(d: Distro, then: (Desktop) -> Unit) {
+        val opts = d.desktops
+        val names = Array(opts.size) { opts[it].label }
+        AlertDialog.Builder(this).setTitle("${d.label} desktop").setItems(names) { _, i -> then(opts[i]) }.show()
+    }
+
+    private fun pickTheme() {
+        val names = cfg.themeNames().toTypedArray()
+        if (names.isEmpty()) return
+        AlertDialog.Builder(this).setTitle("Theme").setItems(names) { _, i ->
+            cfg.setTheme(names[i]); reloadConfig(true)
+        }.show()
     }
 
     private fun copyScreen() {
@@ -246,44 +281,116 @@ class MainActivity : Activity(), Sessions.Ui {
 
     // ------------------------------------------------------------------ sessions
 
-    private fun startFlow() {
+    private fun startFlow() = ensureInstalled(cfg.distro) { ensureSession() }
+
+    /** Downloads and unpacks [d] if needed (with the progress overlay), then runs [then]. */
+    private fun ensureInstalled(d: Distro, then: () -> Unit) {
         if (installing) return
-        if (paths.proot.isFile && !Bootstrap.isInstalled(paths)) {
-            installing = true
-            overlay.visibility = View.VISIBLE
-            Thread {
-                try {
-                    Bootstrap.install(this, paths, cfg) { msg, pct ->
-                        runOnUiThread { overlayStatus.text = msg; overlayBar.progress = pct }
-                    }
-                    runOnUiThread { installing = false; overlay.visibility = View.GONE; ensureSession() }
-                } catch (e: Exception) {
-                    runOnUiThread {
-                        installing = false
-                        overlayTitle.text = "Setup failed"
-                        overlayStatus.text = "${e.message}\n\nTap to retry."
-                        overlay.setOnClickListener { overlay.setOnClickListener(null); overlayTitle.text = "Setting up Ubuntu"; startFlow() }
-                    }
+        if (!paths.proot.isFile || Bootstrap.isInstalled(paths, d)) { then(); return }
+        installing = true
+        overlayTitle.text = "Setting up ${d.label}"
+        overlayStatus.text = ""
+        overlayBar.progress = 0
+        overlay.visibility = View.VISIBLE
+        Thread {
+            try {
+                Bootstrap.install(this, paths, cfg, d) { msg, pct ->
+                    runOnUiThread { overlayStatus.text = msg; overlayBar.progress = pct }
                 }
-            }.start()
-        } else {
-            ensureSession()
-        }
+                runOnUiThread { installing = false; overlay.visibility = View.GONE; then() }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    installing = false
+                    overlayTitle.text = "Setup failed"
+                    overlayStatus.text = "${e.message}\n\nTap to retry, or open the menu for another distro."
+                    overlay.setOnClickListener { overlay.setOnClickListener(null); ensureInstalled(d, then) }
+                }
+            }
+        }.start()
     }
 
     private fun ensureSession() {
         if (Sessions.list.isEmpty()) newSession() else attach(current ?: Sessions.list.first())
     }
 
-    private fun newSession() {
+    private fun newSession(d: Distro = cfg.distro) {
         if (installing) return
-        val spec = Launcher.spec(paths, cfg)
+        ensureInstalled(d) { openSession(d) }
+    }
+
+    private fun openSession(
+        d: Distro, command: String? = null, env: Map<String, String> = emptyMap(), tag: String = "",
+    ): TerminalSession {
+        if (paths.proot.isFile && Bootstrap.isInstalled(paths, d)) Bootstrap.refreshOverlay(this, paths, cfg, d)
+        val spec = Launcher.spec(paths, cfg, d, command, env)
         val cols = if (term.width > 0) term.gridCols else 80
         val rows = if (term.height > 0) term.gridRows else 24
         val s = TerminalSession(Sessions.nextId(), spec, cols, rows, cfg.scrollback)
+        s.tag = if (tag.isNotEmpty()) tag else if (d != cfg.distro) "${d.id.take(4)}·" else ""
         Sessions.add(s)
         attach(s)
         s.start()
+        return s
+    }
+
+    // ------------------------------------------------------------------ desktop
+
+    private fun randomString(n: Int, alphabet: String): String {
+        val r = SecureRandom()
+        return buildString { repeat(n) { append(alphabet[r.nextInt(alphabet.length)]) } }
+    }
+
+    private fun startDesktop(d: Distro, de: Desktop) {
+        if (!paths.proot.isFile) {
+            Toast.makeText(this, "proot is not bundled in this build", Toast.LENGTH_LONG).show()
+            return
+        }
+        stopDesktop()
+        cfg.xol.set("desktop.environment.${d.id}", de.id)
+        reloadConfig(false)
+        ensureInstalled(d) {
+            val port = cfg.desktopPort
+            val token = randomString(16, "0123456789abcdef")
+            val pass = randomString(8, "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+            val env = mapOf("XOL_DESKTOP" to de.id, "XOL_TOKEN" to token, "XOL_VNC_PASSWORD" to pass)
+            val s = openSession(d, "xol-desktop start", env, "desk·")
+            DesktopState.set(port, token, pass, s)
+            Toast.makeText(this, "Starting ${de.id} on ${d.label}… the desktop opens when it is ready", Toast.LENGTH_LONG).show()
+            waitForDesktop(s, port)
+        }
+    }
+
+    private fun portOpen(port: Int): Boolean = try {
+        Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 500); true }
+    } catch (ignored: Exception) {
+        false
+    }
+
+    private fun waitForDesktop(s: TerminalSession, port: Int) {
+        Thread {
+            val deadline = System.currentTimeMillis() + 20 * 60_000L
+            while (System.currentTimeMillis() < deadline && DesktopState.session === s) {
+                if (s.exitCode != null) {
+                    runOnUiThread {
+                        Toast.makeText(this, "Desktop stopped, see the desk tab for details", Toast.LENGTH_LONG).show()
+                        DesktopState.clear()
+                    }
+                    return@Thread
+                }
+                if (portOpen(port)) { runOnUiThread { openDesktopView() }; return@Thread }
+                try { Thread.sleep(1500) } catch (ignored: InterruptedException) { return@Thread }
+            }
+        }.start()
+    }
+
+    private fun openDesktopView() {
+        if (DesktopState.active) startActivity(Intent(this, DesktopActivity::class.java))
+    }
+
+    private fun stopDesktop() {
+        val s = DesktopState.session ?: return
+        DesktopState.clear()
+        if (Sessions.list.contains(s)) closeSession(s)
     }
 
     private fun attach(s: TerminalSession) {

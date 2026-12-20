@@ -1,0 +1,28 @@
+#!/bin/bash
+# First launch inside a rootless distro: refresh the package index and install the base packages.
+# Packages come from firstboot.packages in ~/.xol/xol.properties (passed in as XOL_FIRSTBOOT_PACKAGES).
+set -u
+. /usr/local/lib/xol/common.sh
+
+marker=/var/lib/xol/firstboot.done
+[ -e "$marker" ] && exit 0
+
+say "first launch: setting up $(xol_distro) (package index + base packages)"
+arch_prepare_pacman
+
+if [ "$(xol_distro)" = arch ]; then
+    pacman -Syu --noconfirm || { warn "pacman update failed (offline?). It will retry next launch."; exit 0; }
+else
+    pm_update || { warn "apt update failed (offline?). It will retry next launch."; exit 0; }
+fi
+
+pkgs="${XOL_FIRSTBOOT_PACKAGES:-ca-certificates curl wget nano git less}"
+# shellcheck disable=SC2086
+if pm_install $pkgs; then
+    mkdir -p /var/lib/xol
+    touch "$marker"
+    printf '%sXol: ready.%s Try: xol lib install all   |   xol-desktop start\n' "$c_green" "$c_off"
+    hook_run first-boot-done
+else
+    warn "some packages failed to install; will retry next launch"
+fi

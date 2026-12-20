@@ -1,0 +1,268 @@
+#!/bin/bash
+# xol-desktop: install and run a full desktop inside this distro, shown in the app over VNC + noVNC.
+#
+#   xol-desktop start [xfce|gnome|sway|hyprland]   install if needed, then run (stays in the foreground)
+#   xol-desktop install <de>                       only install
+#   xol-desktop stop
+#   xol-desktop theme list | set <name>            GTK theme + icons
+#   xol-desktop status
+#
+# Desktops: xfce (default on Ubuntu/Debian), gnome, sway, hyprland (Arch only; falls back to xfce).
+# Rootless note: there is no GPU access, so everything renders in software (llvmpipe).
+set -u
+. /usr/local/lib/xol/common.sh
+
+PORT="${XOL_DESKTOP_PORT:-6080}"
+RES="${XOL_DESKTOP_RES:-1280x720}"
+TOKEN="${XOL_TOKEN:-xol}"
+PASS="${XOL_VNC_PASSWORD:-xolxolxol}"
+THEME="${XOL_DESKTOP_THEME:-mocha}"
+DISPLAY_NUM=1
+X_VNC_PORT=$((5900 + DISPLAY_NUM))
+WL_VNC_PORT=5900
+STATE=/tmp/xol-desktop
+DISTRO="$(xol_distro)"
+export XDG_RUNTIME_DIR=/tmp/xol-xdg
+
+default_de() { [ "$DISTRO" = arch ] && echo hyprland || echo xfce; }
+
+# ---------------------------------------------------------------- packages
+
+base_pkgs() {
+    case "$DISTRO" in
+        arch) echo "tigervnc novnc python-websockify xorg-xauth xorg-xhost dbus mesa noto-fonts ttf-dejavu curl" ;;
+        *)    echo "tigervnc-standalone-server tigervnc-common novnc websockify dbus-x11 x11-xserver-utils xauth libgl1-mesa-dri fonts-noto-core fonts-dejavu-core curl ca-certificates" ;;
+    esac
+}
+
+de_pkgs() {
+    case "$DISTRO:$1" in
+        arch:xfce)       echo "xfce4 xfce4-terminal mousepad thunar-archive-plugin" ;;
+        arch:gnome)      echo "gnome-shell gnome-session gnome-terminal nautilus gnome-control-center gnome-text-editor" ;;
+        arch:sway)       echo "sway wayvnc foot waybar wofi swaybg" ;;
+        arch:hyprland)   echo "hyprland wayvnc foot waybar wofi swaybg" ;;
+        *:xfce)          echo "xfce4 xfce4-terminal mousepad" ;;
+        *:gnome)         echo "gnome-session gnome-shell gnome-terminal nautilus gnome-text-editor" ;;
+        *:sway)          echo "sway wayvnc foot waybar wofi swaybg" ;;
+        *)               return 1 ;;
+    esac
+}
+
+is_wayland() { case "$1" in sway|hyprland) return 0 ;; *) return 1 ;; esac; }
+
+install_chromium() {
+    command -v chromium >/dev/null 2>&1 && [ -x /usr/local/bin/chromium-xol ] && return 0
+    say "installing Chromium"
+    case "$DISTRO" in
+        ubuntu)
+            # Ubuntu's own chromium package is a snap stub that cannot run here, so use the xtradeb PPA (a real .deb).
+            pm_install software-properties-common gnupg
+            add-apt-repository -y ppa:xtradeb/apps && apt-get update
+            pm_install chromium || warn "Chromium could not be installed from the xtradeb PPA (no arm64 build?). Try: apt install firefox-esr or epiphany-browser" ;;
+        *)
+            pm_install chromium || warn "Chromium could not be installed" ;;
+    esac
+    # Chromium cannot use its sandbox or the GPU inside proot.
+    local flags="--no-sandbox --disable-gpu --disable-dev-shm-usage --test-type"
+    mkdir -p /etc/chromium.d "$HOME/.config"
+    printf 'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS %s"\n' "$flags" > /etc/chromium.d/xol
+    printf '%s\n' $flags > "$HOME/.config/chromium-flags.conf"
+    local real=""
+    for c in /usr/lib/chromium/chromium /usr/bin/chromium; do [ -x "$c" ] && { real="$c"; break; }; done
+    if [ -n "$real" ]; then
+        printf '#!/bin/sh\nexec %s %s "$@"\n' "$real" "$flags" > /usr/local/bin/chromium-xol
+        chmod 755 /usr/local/bin/chromium-xol
+        ln -sf chromium-xol /usr/local/bin/chromium
+    fi
+}
+
+cmd_install() {
+    local de="${1:-$(default_de)}"
+    de_pkgs "$de" >/dev/null || die "desktop '$de' is not available on $DISTRO (choose: xfce gnome sway$([ "$DISTRO" = arch ] && echo ' hyprland'))"
+    arch_prepare_pacman
+    [ "$DISTRO" = arch ] && pacman -Sy --noconfirm >/dev/null 2>&1 || pm_update || die "package index update failed (offline?)"
+    say "installing desktop base"
+    # shellcheck disable=SC2046
+    pm_install $(base_pkgs) || die "base packages failed"
+    say "installing $de"
+    # shellcheck disable=SC2046
+    pm_install $(de_pkgs "$de") || die "$de packages failed"
+    install_chromium
+    theme_apply "$THEME" || true
+    mkdir -p /var/lib/xol && touch "/var/lib/xol/desktop-$de.done"
+}
+
+# ---------------------------------------------------------------- themes
+
+theme_table() { # name -> "gtk-theme|icon-theme|packages"
+    case "$DISTRO:$1" in
+        arch:mocha|arch:materia)  echo "Materia-dark|Papirus-Dark|materia-gtk-theme papirus-icon-theme" ;;
+        arch:nova|arch:arc)       echo "Arc-Dark|Papirus-Dark|arc-gtk-theme papirus-icon-theme" ;;
+        arch:greybird)            echo "Greybird-dark|Papirus-Dark|xfce-theme-greybird papirus-icon-theme" ;;
+        *:mocha|*:materia)        echo "Materia-dark|Papirus-Dark|materia-gtk-theme papirus-icon-theme" ;;
+        *:nova|*:arc)             echo "Arc-Dark|Papirus-Dark|arc-theme papirus-icon-theme" ;;
+        *:greybird)               echo "Greybird-dark|Papirus-Dark|greybird-gtk-theme papirus-icon-theme" ;;
+        *:adwaita-dark)           echo "Adwaita-dark|Adwaita|gnome-themes-extra" ;;
+        *)                        return 1 ;;
+    esac
+}
+
+theme_apply() {
+    local name="$1" row gtk icons pk
+    row="$(theme_table "$name")" || { warn "unknown theme '$name' (try: xol-desktop theme list)"; return 1; }
+    gtk="${row%%|*}"; row="${row#*|}"; icons="${row%%|*}"; pk="${row#*|}"
+    # shellcheck disable=SC2086
+    pm_install $pk >/dev/null 2>&1 || warn "theme packages not installed: $pk"
+    mkdir -p "$HOME/.config/gtk-3.0" "$HOME/.config/gtk-4.0"
+    for f in "$HOME/.config/gtk-3.0/settings.ini" "$HOME/.config/gtk-4.0/settings.ini"; do
+        printf '[Settings]\ngtk-theme-name=%s\ngtk-icon-theme-name=%s\ngtk-font-name=Noto Sans 10\ngtk-application-prefer-dark-theme=1\n' "$gtk" "$icons" > "$f"
+    done
+    printf 'gtk-theme-name="%s"\ngtk-icon-theme-name="%s"\n' "$gtk" "$icons" > "$HOME/.gtkrc-2.0"
+    if [ -n "${DISPLAY:-}" ] && command -v xfconf-query >/dev/null 2>&1; then
+        xfconf-query -c xsettings -p /Net/ThemeName -n -t string -s "$gtk" 2>/dev/null
+        xfconf-query -c xsettings -p /Net/IconThemeName -n -t string -s "$icons" 2>/dev/null
+        xfconf-query -c xfwm4 -p /general/theme -n -t string -s "$gtk" 2>/dev/null
+    fi
+    say "theme: $gtk + $icons"
+}
+
+cmd_theme() {
+    case "${1:-list}" in
+        list) printf 'mocha (Materia-dark)\nnova (Arc-Dark)\ngreybird\nadwaita-dark\n' ;;
+        set) [ -n "${2:-}" ] || die "usage: xol-desktop theme set <name>"; theme_apply "$2" ;;
+        *) die "usage: xol-desktop theme list | set <name>" ;;
+    esac
+}
+
+# ---------------------------------------------------------------- running
+
+stop_all() {
+    for p in websockify Xtigervnc Xvnc Hyprland sway wayvnc xfce4-session gnome-session gnome-shell waybar; do
+        pkill -x "$p" 2>/dev/null
+    done
+    rm -f /tmp/.X${DISPLAY_NUM}-lock "/tmp/.X11-unix/X${DISPLAY_NUM}"
+    hook_run desktop-stop
+}
+
+wait_port() { # port seconds
+    local i
+    for ((i = 0; i < $2; i++)); do
+        (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
+        sleep 1
+    done
+    return 1
+}
+
+novnc_dir() {
+    for d in /usr/share/novnc /usr/share/webapps/novnc; do [ -f "$d/vnc.html" ] && { echo "$d"; return; }; done
+    echo /usr/share/novnc
+}
+
+start_x11() { # de
+    local de="$1" xvnc session
+    xvnc="$(command -v Xtigervnc || command -v Xvnc || true)"
+    [ -n "$xvnc" ] || die "no TigerVNC X server found (Xtigervnc/Xvnc)"
+    mkdir -p "$HOME/.vnc" /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
+    local passwd_cmd
+    passwd_cmd="$(command -v tigervncpasswd || command -v vncpasswd || true)"
+    [ -n "$passwd_cmd" ] || die "vncpasswd not found"
+    printf '%s\n%s\n\n' "$PASS" "$PASS" | "$passwd_cmd" "$HOME/.vnc/passwd" >/dev/null 2>&1
+    chmod 600 "$HOME/.vnc/passwd"
+    rm -f "/tmp/.X${DISPLAY_NUM}-lock" "/tmp/.X11-unix/X${DISPLAY_NUM}"
+
+    "$xvnc" ":$DISPLAY_NUM" -geometry "$RES" -depth 24 -rfbport "$X_VNC_PORT" -rfbauth "$HOME/.vnc/passwd" \
+        -SecurityTypes VncAuth -localhost -nolisten tcp -ac >"$STATE/xvnc.log" 2>&1 &
+    wait_port "$X_VNC_PORT" 20 || { cat "$STATE/xvnc.log" >&2; die "the VNC server did not start"; }
+
+    export DISPLAY=":$DISPLAY_NUM" LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe XDG_SESSION_TYPE=x11
+    case "$de" in
+        xfce)  export XDG_CURRENT_DESKTOP=XFCE;  session="startxfce4" ;;
+        gnome) export XDG_CURRENT_DESKTOP=GNOME GNOME_SHELL_SESSION_MODE=ubuntu; session="gnome-session" ;;
+    esac
+    if command -v dbus-launch >/dev/null 2>&1; then
+        dbus-launch --exit-with-session $session >"$STATE/session.log" 2>&1 &
+    else
+        dbus-run-session -- $session >"$STATE/session.log" 2>&1 &
+    fi
+    # compositing is the heaviest thing in software rendering; wallpaper + theme once the session is up
+    ( sleep 10
+      [ "$de" = xfce ] && command -v xfconf-query >/dev/null 2>&1 && xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s false
+      theme_apply "$THEME" >/dev/null 2>&1
+      if [ "$de" = xfce ] && [ -f /usr/share/backgrounds/xol.png ]; then
+          for p in $(xfconf-query -c xfce4-desktop -l 2>/dev/null | grep last-image); do
+              xfconf-query -c xfce4-desktop -p "$p" -s /usr/share/backgrounds/xol.png 2>/dev/null
+          done
+      fi ) &
+    echo "$TOKEN: 127.0.0.1:$X_VNC_PORT" > "$STATE/tokens"
+}
+
+start_wayland() { # de -> returns non-zero when the compositor or wayvnc fails
+    local de="$1" conf
+    mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+    export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP="$de"
+    export WLR_LIBINPUT_NO_DEVICES=1 XOL_RES="$RES"
+    sed "s/@RES@/$RES/g; s/@THEME@/$THEME/g" "/etc/xol/desktop/$de.conf" > "$STATE/$de.conf"
+    conf="$STATE/$de.conf"
+    case "$de" in
+        sway)
+            WLR_BACKENDS=headless WLR_RENDERER=pixman sway -c "$conf" >"$STATE/compositor.log" 2>&1 & ;;
+        hyprland)
+            AQ_BACKEND=headless WLR_RENDERER_ALLOW_SOFTWARE=1 AQ_NO_MODIFIERS=1 \
+                Hyprland -c "$conf" >"$STATE/compositor.log" 2>&1 & ;;
+    esac
+    local pid=$!
+    if ! wait_port "$WL_VNC_PORT" 25 || ! kill -0 "$pid" 2>/dev/null; then
+        warn "$de did not come up; log: $STATE/compositor.log"
+        tail -n 8 "$STATE/compositor.log" >&2
+        return 1
+    fi
+    echo "$TOKEN: 127.0.0.1:$WL_VNC_PORT" > "$STATE/tokens"
+}
+
+cmd_start() {
+    local de="${1:-${XOL_DESKTOP:-auto}}"
+    [ "$de" = auto ] && de="$(default_de)"
+    mkdir -p "$STATE"
+    stop_all >/dev/null 2>&1
+    sleep 1
+    local want="$de"
+    [ "$de" = hyprland ] && [ "$DISTRO" != arch ] && { warn "Hyprland is only packaged for Arch here; using xfce"; de=xfce; want=xfce; }
+    if [ ! -e "/var/lib/xol/desktop-$de.done" ]; then cmd_install "$de" || exit 1; fi
+
+    say "starting $de on $DISTRO (display $RES)"
+    local started=0
+    if is_wayland "$de"; then
+        if start_wayland "$de"; then started=1; else
+            stop_all >/dev/null 2>&1
+            if [ "$want" = hyprland ] || [ "$want" = sway ]; then
+                warn "falling back to xfce"
+                de=xfce
+                [ -e /var/lib/xol/desktop-xfce.done ] || cmd_install xfce || exit 1
+                start_x11 xfce && started=1
+            fi
+        fi
+    else
+        start_x11 "$de" && started=1
+    fi
+    [ "$started" = 1 ] || die "the desktop could not be started"
+
+    trap 'stop_all >/dev/null 2>&1; exit 0' INT TERM
+    hook_run desktop-start "$de"
+    say "desktop ready: noVNC on 127.0.0.1:$PORT  (the app opens it automatically; Ctrl-C stops it)"
+    websockify --web="$(novnc_dir)" --token-plugin=TokenFile --token-source="$STATE/tokens" "127.0.0.1:$PORT" &
+    wait $!
+    stop_all >/dev/null 2>&1
+}
+
+cmd_status() {
+    if wait_port "$PORT" 1; then echo "running (noVNC on 127.0.0.1:$PORT)"; else echo "stopped"; fi
+}
+
+case "${1:-help}" in
+    start)   shift; cmd_start "$@" ;;
+    install) shift; cmd_install "$@" ;;
+    stop)    stop_all; echo stopped ;;
+    theme)   shift; cmd_theme "$@" ;;
+    status)  cmd_status ;;
+    *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; [ "${1:-help}" = help ] || exit 2 ;;
+esac

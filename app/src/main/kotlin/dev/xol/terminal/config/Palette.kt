@@ -68,16 +68,16 @@ class Palette(
 
         /**
          * Reads `<name>.background`, `.foreground`, `.cursor`, `.selection`, `.selection.text`
-         * and `.color0` .. `.color15` from colors.properties; anything missing falls back to
+         * and `.color0` .. `.color15` from colors.properties and themes/*.properties; anything missing falls back to
          * the built-in theme with the same name (or Mocha).
          */
-        fun fromProps(name: String, p: PropFile): Palette {
+        fun fromProps(name: String, p: Map<String, String>): Palette {
             val base = when (name) {
                 "nova" -> nova()
                 else -> mocha()
             }
             fun col(key: String, def: Int): Int =
-                p.map["$name.$key"]?.let { runCatching { Color.parseColor(it) }.getOrNull() } ?: def
+                p["$name.$key"]?.let { runCatching { Color.parseColor(it) }.getOrNull() } ?: def
             val ansi = IntArray(16) { col("color$it", base.ansi[it]) }
             return Palette(
                 name,

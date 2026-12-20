@@ -17,6 +17,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RES = os.path.join(ROOT, "app", "src", "main", "res")
 DOCS = os.path.join(ROOT, "docs")
 FONT = os.path.join(ROOT, "app", "src", "main", "assets", "xol", "font.ttf")
+WALLPAPER = os.path.join(ROOT, "app", "src", "main", "assets", "rootfs-overlay", "common",
+                         "usr", "share", "backgrounds", "xol.png")
 
 MAUVE = (203, 166, 247)
 BLUE = (137, 180, 250)
@@ -125,6 +127,23 @@ def wordmark(height=640):
     return img
 
 
+def wallpaper(w=1920, h=1080):
+    """Desktop wallpaper: Catppuccin crust-to-base gradient with the mark softly glowing in the middle."""
+    top, bottom = (17, 17, 27), (30, 30, 46)
+    img = Image.new("RGB", (w, h))
+    px = img.load()
+    for y in range(h):
+        c = lerp(top, bottom, y / (h - 1))
+        for x in range(w):
+            px[x, y] = c
+    img = img.convert("RGBA")
+    mark = with_glow(glyph(int(h * 0.46)), 0.05, 0.7)
+    faded = mark.copy()
+    faded.putalpha(mark.getchannel("A").point(lambda v: int(v * 0.55)))
+    img.alpha_composite(faded, ((w - mark.size[0]) // 2, (h - mark.size[1]) // 2 - int(h * 0.03)))
+    return img.convert("RGB")
+
+
 def save(img, *parts):
     p = os.path.join(*parts)
     os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -146,6 +165,11 @@ def main():
     # adaptive icon foreground: 108dp canvas at xxxhdpi = 432px, art kept inside the 66% safe zone
     fg = glyph(432, scale=0.62)
     save(with_glow(fg, 0.03, 0.45), RES, "drawable-nodpi", "ic_launcher_foreground.png")
+
+    # desktop wallpaper shipped inside the Ubuntu/Debian/Arch overlay
+    os.makedirs(os.path.dirname(WALLPAPER), exist_ok=True)
+    wallpaper().save(WALLPAPER, optimize=True)
+    print("wrote", os.path.relpath(WALLPAPER, ROOT))
 
     # Play-style 512px icon for the README / releases
     save(rounded(on_black(with_glow(glyph(512))), 0.2), DOCS, "icon-512.png")

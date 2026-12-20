@@ -15,17 +15,21 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
 import java.util.zip.GZIPInputStream
 
 /**
- * Downloads the official ubuntu-base rootfs from cdimage.ubuntu.com, verifies its SHA256,
- * unpacks it without root and applies the files from assets/rootfs-overlay.
+ * Downloads an official rootfs (Ubuntu Base, Debian docker rootfs or Arch Linux ARM), verifies its
+ * checksum, unpacks it without root and applies the Xol overlay layers for that distro.
  */
 object Bootstrap {
-    fun isInstalled(paths: Paths): Boolean =
-        paths.installedMarker.isFile && File(paths.rootfs, "usr/bin/env").exists()
+    /** Bump when assets/rootfs-overlay changes so existing installs pick up the new scripts. */
+    private const val OVERLAY_VERSION = "1.1.0-1"
 
-    fun ubuntuArch(): String = when (Build.SUPPORTED_ABIS.firstOrNull()) {
+    fun isInstalled(paths: Paths, d: Distro): Boolean =
+        paths.installedMarker(d).isFile && File(paths.rootfs(d), "usr/bin/env").exists()
+
+    fun cpuArch(): String = when (Build.SUPPORTED_ABIS.firstOrNull()) {
         "arm64-v8a" -> "arm64"
         "armeabi-v7a" -> "armhf"
         "x86_64" -> "amd64"
@@ -33,70 +37,154 @@ object Bootstrap {
     }
 
     /** `repo.mirror=auto` -> ports.ubuntu.com for ARM, archive.ubuntu.com for x86_64. */
-    fun mirror(cfg: XolConfig): String {
+    fun ubuntuMirror(cfg: XolConfig): String {
         val m = cfg.xol.str("repo.mirror", "auto")
         if (m != "auto") return m.trimEnd('/')
-        return if (ubuntuArch() == "amd64") "http://archive.ubuntu.com/ubuntu"
+        return if (cpuArch() == "amd64") "http://archive.ubuntu.com/ubuntu"
         else "http://ports.ubuntu.com/ubuntu-ports"
     }
 
-    fun install(ctx: Context, paths: Paths, cfg: XolConfig, progress: (String, Int) -> Unit) {
-        paths.ensureDirs()
-        val version = cfg.xol.str("ubuntu.version", "24.04")
-        val arch = ubuntuArch()
+    private class Source(val url: String, val algo: String, val expected: String, val ext: String, val label: String)
 
-        progress("Looking up Ubuntu $version ($arch)…", 0)
-        var url = cfg.xol.str("ubuntu.rootfs.url", "")
-        var expectedSha = cfg.xol.str("ubuntu.rootfs.sha256", "")
-        if (url.isEmpty()) {
-            val base = "https://cdimage.ubuntu.com/ubuntu-base/releases/$version/release/"
-            val name = latestTarball(base, version, arch)
-            url = base + name
-            if (expectedSha.isEmpty()) expectedSha = lookupSha(base, name)
+    private fun resolve(d: Distro, cfg: XolConfig): Source {
+        val arch = cpuArch()
+        val x = cfg.xol
+        val src: Source = when (d) {
+            Distro.UBUNTU -> {
+                val version = x.str("ubuntu.version", "24.04")
+                var url = x.str("ubuntu.rootfs.url", "")
+                var sha = x.str("ubuntu.rootfs.sha256", "")
+                if (url.isEmpty()) {
+                    val base = "https://cdimage.ubuntu.com/ubuntu-base/releases/$version/release/"
+                    val name = latestTarball(base, version, arch)
+                    url = base + name
+                    if (sha.isEmpty()) sha = lookupSha(base, name)
+                }
+                Source(url, "SHA-256", sha, "gz", "Ubuntu $version ($arch)")
+            }
+            Distro.DEBIAN -> {
+                val suite = x.str("debian.suite", "trixie")
+                var url = x.str("debian.rootfs.url", "")
+                var sha = x.str("debian.rootfs.sha256", "")
+                if (url.isEmpty()) {
+                    val branch = when (arch) {
+                        "arm64" -> "dist-arm64v8"
+                        "armhf" -> "dist-arm32v7"
+                        else -> "dist-amd64"
+                    }
+                    url = "https://github.com/debuerreotype/docker-debian-artifacts/raw/$branch/$suite/slim/rootfs.tar.xz"
+                    if (sha.isEmpty()) sha = firstToken(url + ".sha256")
+                }
+                Source(url, "SHA-256", sha, "xz", "Debian $suite ($arch)")
+            }
+            Distro.ARCH -> {
+                var url = x.str("arch.rootfs.url", "")
+                var md5 = x.str("arch.rootfs.md5", "")
+                if (url.isEmpty()) {
+                    val name = when (arch) {
+                        "arm64" -> "ArchLinuxARM-aarch64-latest.tar.gz"
+                        "armhf" -> "ArchLinuxARM-armv7-latest.tar.gz"
+                        else -> throw IOException(
+                            "Arch Linux ARM has no x86_64 build. Set arch.rootfs.url in xol.properties to use your own rootfs.")
+                    }
+                    url = "http://os.archlinuxarm.org/os/$name"
+                    if (md5.isEmpty()) md5 = firstToken("$url.md5")
+                }
+                Source(url, "MD5", md5, "gz", "Arch Linux ARM ($arch)")
+            }
         }
+        return src
+    }
 
-        val archive = File(paths.cache, "ubuntu-base.tar.gz")
-        download(url, archive, expectedSha.ifEmpty { null }) { pct ->
-            progress("Downloading Ubuntu base… $pct%", pct * 40 / 100)
+    fun install(ctx: Context, paths: Paths, cfg: XolConfig, d: Distro, progress: (String, Int) -> Unit) {
+        paths.ensureDirs()
+        progress("Looking up ${d.label}…", 0)
+        val src = resolve(d, cfg)
+
+        val archive = File(paths.cache, "rootfs-${d.id}.tar.${src.ext}")
+        download(src.url, archive, src.algo, src.expected.ifEmpty { null }) { pct ->
+            progress("Downloading ${src.label}… $pct%", pct * 40 / 100)
         }
 
         progress("Unpacking (no root)…", 40)
-        paths.rootfs.deleteRecursively()
-        paths.rootfs.mkdirs()
-        extract(archive, paths.rootfs) { pct -> progress("Unpacking… $pct%", 40 + pct * 50 / 100) }
+        val root = paths.rootfs(d)
+        root.deleteRecursively()
+        root.mkdirs()
+        extract(archive, root, src.ext) { pct -> progress("Unpacking… $pct%", 40 + pct * 50 / 100) }
         archive.delete()
 
         progress("Applying Xol overlay…", 92)
-        applyOverlay(ctx, paths, cfg)
-        for (d in listOf("tmp", "root", "proc", "sys", "dev", "run", "var/lib/xol")) File(paths.rootfs, d).mkdirs()
-        Os.chmod(File(paths.rootfs, "tmp").path, "1777".toInt(8))
-        paths.installedMarker.writeText("$version $arch ${System.currentTimeMillis()}\n")
+        applyOverlay(ctx, paths, cfg, d)
+        for (n in listOf("tmp", "root", "proc", "sys", "dev", "run", "var/lib/xol")) File(root, n).mkdirs()
+        Os.chmod(File(root, "tmp").path, "1777".toInt(8))
+        paths.installedMarker(d).writeText("${src.label} ${System.currentTimeMillis()}\n")
         progress("Done", 100)
     }
 
-    /** Called before every launch: DNS, tmp dir, and sources that follow xol.properties. */
-    fun prepareRuntime(paths: Paths, cfg: XolConfig) {
-        val etc = File(paths.rootfs, "etc")
+    /** Re-copies the overlay when the app shipped newer scripts. Cheap no-op otherwise. */
+    fun refreshOverlay(ctx: Context, paths: Paths, cfg: XolConfig, d: Distro) {
+        val marker = paths.overlayMarker(d)
+        if (marker.isFile && marker.readText().trim() == OVERLAY_VERSION) return
+        applyOverlay(ctx, paths, cfg, d)
+    }
+
+    /** Called before every launch: DNS, tmp dir, and package sources that follow xol.properties. */
+    fun prepareRuntime(paths: Paths, cfg: XolConfig, d: Distro) {
+        val root = paths.rootfs(d)
+        val etc = File(root, "etc")
         etc.mkdirs()
         val dns = cfg.xol.str("dns", "1.1.1.1,8.8.8.8").split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        deleteQuietly(File(etc, "resolv.conf"))
         File(etc, "resolv.conf").writeText(dns.joinToString("\n") { "nameserver $it" } + "\n")
-        File(paths.rootfs, "tmp").mkdirs()
+        File(root, "tmp").mkdirs()
         paths.tmp.mkdirs()
-        val sources = File(etc, "apt/sources.list.d/ubuntu.sources")
-        if (sources.parentFile?.isDirectory == true) {
-            sources.writeText(renderSources(cfg))
+        writeSources(root, cfg, d)
+    }
+
+    private fun writeSources(root: File, cfg: XolConfig, d: Distro) {
+        val dir = File(root, "etc/apt/sources.list.d")
+        when (d) {
+            Distro.UBUNTU -> if (dir.isDirectory) File(dir, "ubuntu.sources").writeText(ubuntuSources(cfg))
+            Distro.DEBIAN -> if (dir.isDirectory || File(root, "etc/apt").isDirectory) {
+                dir.mkdirs()
+                File(dir, "debian.sources").writeText(debianSources(cfg))
+                // older suites use a classic sources.list which would double every entry
+                File(root, "etc/apt/sources.list").delete()
+            }
+            Distro.ARCH -> Unit // pacman keeps its own mirrorlist
         }
     }
 
-    private fun renderSources(cfg: XolConfig): String {
+    private fun ubuntuSources(cfg: XolConfig): String {
         val suite = cfg.xol.str("ubuntu.suite", "noble")
         val comps = cfg.xol.str("repo.components", "main universe restricted multiverse")
         return """
             Types: deb
-            URIs: ${mirror(cfg)}
+            URIs: ${ubuntuMirror(cfg)}
             Suites: $suite $suite-updates $suite-backports $suite-security
             Components: $comps
             Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+        """.trimIndent() + "\n"
+    }
+
+    private fun debianSources(cfg: XolConfig): String {
+        val suite = cfg.xol.str("debian.suite", "trixie")
+        val mirror = cfg.xol.str("debian.mirror", "http://deb.debian.org/debian").trimEnd('/')
+        val security = cfg.xol.str("debian.security", "http://deb.debian.org/debian-security").trimEnd('/')
+        val comps = cfg.xol.str("debian.components", "main contrib non-free non-free-firmware")
+        // plain http on purpose: a fresh Debian rootfs has no CA bundle yet (apt verifies signatures itself)
+        return """
+            Types: deb
+            URIs: $mirror
+            Suites: $suite $suite-updates
+            Components: $comps
+            Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+
+            Types: deb
+            URIs: $security
+            Suites: $suite-security
+            Components: $comps
+            Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
         """.trimIndent() + "\n"
     }
 
@@ -129,6 +217,13 @@ object Bootstrap {
             ?: throw IOException("No ubuntu-base $version $arch tarball listed at $base")
     }
 
+    /** First whitespace-separated token of a small checksum file, or "" when it can't be fetched. */
+    private fun firstToken(url: String): String = try {
+        fetchText(url).trim().split(Regex("\\s+")).firstOrNull().orEmpty()
+    } catch (ignored: Exception) {
+        ""
+    }
+
     private fun lookupSha(base: String, name: String): String = try {
         fetchText(base + "SHA256SUMS").lineSequence()
             .map { it.trim().split(Regex("\\s+")) }
@@ -137,12 +232,12 @@ object Bootstrap {
         ""
     }
 
-    private fun download(url: String, dest: File, sha256: String?, onPct: (Int) -> Unit) {
+    private fun download(url: String, dest: File, algo: String, expected: String?, onPct: (Int) -> Unit) {
         val c = open(url)
         try {
             if (c.responseCode != 200) throw IOException("HTTP ${c.responseCode} for $url")
             val total = c.contentLengthLong
-            val md = MessageDigest.getInstance("SHA-256")
+            val md = MessageDigest.getInstance(algo)
             dest.parentFile?.mkdirs()
             var done = 0L
             var last = -1
@@ -162,11 +257,11 @@ object Bootstrap {
                     }
                 }
             }
-            if (sha256 != null) {
+            if (expected != null) {
                 val got = md.digest().joinToString("") { "%02x".format(it) }
-                if (!got.equals(sha256, ignoreCase = true)) {
+                if (!got.equals(expected, ignoreCase = true)) {
                     dest.delete()
-                    throw IOException("SHA256 mismatch for ${dest.name}: expected $sha256, got $got")
+                    throw IOException("$algo mismatch for ${dest.name}: expected $expected, got $got")
                 }
             }
         } finally {
@@ -183,13 +278,15 @@ object Bootstrap {
             super.read(b, off, len).also { if (it > 0) count += it }
     }
 
-    private fun extract(archive: File, root: File, onPct: (Int) -> Unit) {
+    private fun extract(archive: File, root: File, ext: String, onPct: (Int) -> Unit) {
         val rootCanon = root.canonicalPath
         val total = archive.length().coerceAtLeast(1)
         val counting = Counting(archive.inputStream().buffered(256 * 1024))
         var last = -1
         val deferredLinks = ArrayList<Pair<File, String>>()
-        TarArchiveInputStream(GZIPInputStream(counting, 256 * 1024)).use { tar ->
+        val decompressed: InputStream =
+            if (ext == "xz") XZCompressorInputStream(counting) else GZIPInputStream(counting, 256 * 1024)
+        TarArchiveInputStream(decompressed).use { tar ->
             while (true) {
                 val e = tar.nextEntry ?: break
                 val rel = e.name.removePrefix("./").trimStart('/')
@@ -239,12 +336,11 @@ object Bootstrap {
 
     // ------------------------------------------------------------------ overlay
 
-    private fun applyOverlay(ctx: Context, paths: Paths, cfg: XolConfig) {
-        copyOverlay(ctx, "rootfs-overlay", paths.rootfs, "")
-        File(paths.rootfs, "etc/apt/sources.list.d/ubuntu.sources").also {
-            it.parentFile?.mkdirs()
-            it.writeText(renderSources(cfg))
-        }
+    private fun applyOverlay(ctx: Context, paths: Paths, cfg: XolConfig, d: Distro) {
+        val root = paths.rootfs(d)
+        for (layer in d.overlays) copyOverlay(ctx, "rootfs-overlay/$layer", root, "")
+        writeSources(root, cfg, d)
+        paths.overlayMarker(d).writeText(OVERLAY_VERSION + "\n")
     }
 
     private fun copyOverlay(ctx: Context, assetDir: String, destRoot: File, rel: String) {

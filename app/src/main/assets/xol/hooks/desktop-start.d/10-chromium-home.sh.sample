@@ -1,0 +1,2 @@
+# Open a page when the desktop is up ($1 = xfce, gnome, sway or hyprland).
+( sleep 15; DISPLAY=:1 chromium https://archlinux.org >/dev/null 2>&1 & ) 2>/dev/null

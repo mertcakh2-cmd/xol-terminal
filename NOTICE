@@ -16,3 +16,10 @@ This product bundles or downloads the following third-party components:
 - Ubuntu base root filesystem (downloaded on first launch from cdimage.ubuntu.com) and the
   packages installed from the Ubuntu repositories: licensed by their respective authors;
   see /usr/share/doc/*/copyright inside the Ubuntu environment.
+- Debian root filesystem (downloaded from the debuerreotype docker-debian-artifacts repository) and
+  Arch Linux ARM root filesystem (downloaded from os.archlinuxarm.org): licensed by their respective authors.
+- XZ for Java (Gradle dependency, org.tukaani:xz): public domain.
+- Optional desktop software installed on request inside the distro (XFCE, GNOME, Sway, Hyprland,
+  TigerVNC, noVNC, websockify, Chromium, Materia/Arc/Papirus themes): each under its own license.
+- Terminal theme colors (macchiato, tokyonight, dracula, gruvbox, nord, onedark, solarized): colors only,
+  from their respective MIT-licensed projects.

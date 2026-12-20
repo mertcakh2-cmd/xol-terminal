@@ -120,4 +120,3 @@ PY
 say "Installed into $DEST:"
 ls -l "$DEST"
 say "Now build the APK: ./gradlew assembleDebug"
-

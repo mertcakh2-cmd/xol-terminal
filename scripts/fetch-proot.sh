@@ -40,8 +40,11 @@ print(found or "")
 PY
 }
 
-fetch_pkg() { # name -> extracts into $WORK/<name>/
+P="data/data/com.termux/files/usr"
+
+fetch_pkg() { # name -> extracts into $WORK/<name>/ (once)
     local name="$1" path
+    [ -d "$WORK/$name" ] && return 0
     path="$(deb_path "$name")"
     [ -n "$path" ] || die "package '$name' not found in the Termux repo"
     say "Downloading $name"
@@ -50,45 +53,71 @@ fetch_pkg() { # name -> extracts into $WORK/<name>/
     ( cd "$WORK/$name" && ar x pkg.deb && for f in data.tar.*; do tar -xf "$f"; done )
 }
 
-P="data/data/com.termux/files/usr"
-
-fetch_pkg proot
-fetch_pkg libtalloc
-
 mkdir -p "$DEST"
+fetch_pkg proot
 install -m 0755 "$WORK/proot/$P/bin/proot" "$DEST/libproot.so"
 LOADER="$WORK/proot/$P/libexec/proot/loader"
 [ -f "$LOADER" ] || die "proot loader not found in package"
 install -m 0755 "$LOADER" "$DEST/libproot-loader.so"
-TALLOC="$(ls "$WORK"/libtalloc/$P/lib/libtalloc.so.2* 2>/dev/null | head -1 || true)"
-[ -n "$TALLOC" ] || die "libtalloc.so.2 not found in package"
-install -m 0755 "$TALLOC" "$DEST/libtalloc.so"
 
-# Android only extracts files named lib*.so, so rename the NEEDED entry in place
-# ("libtalloc.so.2" -> "libtalloc.so", padded with NULs to keep every offset unchanged).
-python3 - "$DEST/libproot.so" <<'PY'
-import sys
-p = sys.argv[1]
-b = open(p, "rb").read()
-old, new = b"libtalloc.so.2\x00", b"libtalloc.so\x00\x00\x00"
-assert len(old) == len(new)
-n = b.count(old)
-if n:
-    open(p, "wb").write(b.replace(old, new))
-print(f"patched {n} NEEDED reference(s) in libproot.so")
-PY
+# Libraries Android already provides; everything else proot needs must ship in the APK.
+SYSTEM=" libc.so libm.so libdl.so liblog.so libz.so libstdc++.so libandroid.so ${EXTRA_SYSTEM_LIBS:-} "
+DONE=" "
+: > "$WORK/renames"
 
-# Warn about any other non-system dependency of proot.
-if command -v readelf >/dev/null 2>&1; then
-    needed="$(readelf -d "$DEST/libproot.so" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')"
-    for lib in $needed; do
-        case "$lib" in
-            libc.so|libm.so|libdl.so|liblog.so|libtalloc.so) ;;
-            *) say "WARNING: proot also needs $lib; bundle it as lib${lib#lib}" ;;
-        esac
+needed() { readelf -d "$1" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'; }
+
+copy_lib() { # soname, e.g. libtalloc.so.2 or libandroid-shmem.so
+    local so="$1" pkg out f
+    case "$DONE" in *" $so "*) return 0 ;; esac
+    DONE="$DONE$so "
+    pkg="${so%%.so*}"
+    fetch_pkg "$pkg"
+    f="$(ls "$WORK/$pkg/$P/lib/$so" 2>/dev/null | head -1 || true)"
+    [ -n "$f" ] || f="$(ls "$WORK/$pkg/$P/lib/${pkg}.so"* 2>/dev/null | head -1 || true)"
+    [ -n "$f" ] || die "$so not found in package $pkg"
+    out="${pkg}.so"
+    install -m 0755 "$f" "$DEST/$out"
+    [ "$so" = "$out" ] || echo "$so $out" >> "$WORK/renames"
+    say "Bundled $so as $out"
+    resolve_needed "$DEST/$out"
+}
+
+resolve_needed() {
+    local lib
+    for lib in $(needed "$1"); do
+        case "$SYSTEM" in *" $lib "*) ;; *) copy_lib "$lib" ;; esac
     done
+}
+
+if command -v readelf >/dev/null 2>&1; then
+    resolve_needed "$DEST/libproot.so"
+else
+    say "readelf not found (Termux: pkg install binutils); bundling the known libraries"
+    copy_lib libtalloc.so.2
+    copy_lib libandroid-shmem.so
 fi
+
+# Android only extracts lib*.so, so versioned names ("libtalloc.so.2") are renamed in place.
+# The NUL-padded replacement keeps every ELF offset unchanged.
+python3 - "$WORK/renames" "$DEST" <<'PY'
+import glob, os, sys
+renames = [l.split() for l in open(sys.argv[1]) if l.strip()]
+for path in glob.glob(os.path.join(sys.argv[2], "*.so")):
+    b = open(path, "rb").read()
+    n = 0
+    for old, new in renames:
+        o = old.encode() + b"\x00"
+        w = new.encode() + b"\x00" * (len(o) - len(new))
+        assert len(w) == len(o), (old, new)
+        n += b.count(o)
+        b = b.replace(o, w)
+    if n:
+        open(path, "wb").write(b)
+        print(f"patched {n} NEEDED reference(s) in {os.path.basename(path)}")
+PY
 
 say "Installed into $DEST:"
 ls -l "$DEST"
 say "Now build the APK: ./gradlew assembleDebug"
+

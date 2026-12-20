@@ -120,7 +120,7 @@ class MainActivity : Activity(), Sessions.Ui {
 
         val frame = FrameLayout(this).apply {
             addView(term, FrameLayout.LayoutParams(-1, -1))
-            addView(overlay, FrameLayout.LayoutParams(-1, -1))
+            addView(this@MainActivity.overlay, FrameLayout.LayoutParams(-1, -1))
         }
         root.addView(top, LinearLayout.LayoutParams(-1, dp(40)))
         root.addView(frame, LinearLayout.LayoutParams(-1, 0, 1f))
